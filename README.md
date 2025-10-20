@@ -367,12 +367,19 @@ User=root
 WorkingDirectory=/home/npm-cert-sync
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:~/.local/bin"
 ExecStart=/home/npm-cert-sync/run.sh
+SuccessExitStatus=0 2
 StandardOutput=journal
 StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+**Важно:** `SuccessExitStatus=0 2` означает, что systemd считает успешными оба кода выхода:
+- `0` - нормальный успех (сертификаты синхронизированы)
+- `2` - нет изменений (сертификаты не изменились, это тоже успех)
+
+Без этой строки systemd выдаёт ошибку при коде выхода 2, хотя это нормальное состояние.
 
 **`/etc/systemd/system/npm-cert-sync.timer`** - таймер для запуска сервиса по расписанию
 ```ini

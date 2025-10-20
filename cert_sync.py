@@ -594,6 +594,7 @@ User=root
 WorkingDirectory={self.script_path.parent}
 Environment="PATH={self.systemd_path}"
 ExecStart={self.wrapper_script}
+SuccessExitStatus=0 2
 StandardOutput=journal
 StandardError=journal
 
