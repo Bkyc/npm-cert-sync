@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,7 @@ import yaml
 
 # Константы
 DEFAULT_TOKEN_FILE = ".token"
-DEFAULT_CERT_HASH_DIR = ".cert_hash"
+DEFAULT_CERT_METADATA_DIR = ".cert_metadata"
 DEFAULT_CONFIG_FILE = "config.yaml"
 TIMEOUT = 30
 
@@ -226,7 +228,7 @@ class CertSyncManager:
         """
         self.config = config
         self.npm_client = npm_client
-        self.hash_dir = Path(DEFAULT_CERT_HASH_DIR)
+        self.hash_dir = Path(DEFAULT_CERT_METADATA_DIR)
         self.hash_dir.mkdir(exist_ok=True)
 
     def _get_hash_file(self, cert_id: int) -> Path:
@@ -238,7 +240,7 @@ class CertSyncManager:
         Returns:
             Path к файлу хеша
         """
-        return self.hash_dir / f"{cert_id}.hash"
+        return self.hash_dir / f"{cert_id}.json"
 
     def _compute_hash(self, content: bytes) -> str:
         """Вычислить SHA256 хеш содержимого.
@@ -279,6 +281,64 @@ class CertSyncManager:
         """
         hash_value = self._compute_hash(content)
         self._get_hash_file(cert_id).write_text(hash_value)
+
+    def _get_metadata_file(self, cert_id: int) -> Path:
+        """Получить путь к файлу метаданных для сертификата.
+
+        Args:
+            cert_id: ID сертификата
+
+        Returns:
+            Path к файлу метаданных JSON
+        """
+        return self.hash_dir / f"{cert_id}.json"
+
+    def _check_if_changed_via_api(self, cert_id: int) -> bool:
+        """Проверить, изменился ли сертификат через API метаданные.
+
+        Args:
+            cert_id: ID сертификата
+
+        Returns:
+            True если сертификат изменился, иначе False
+
+        Raises:
+            NPMClientError: При ошибке получения метаданных с API
+        """
+        try:
+            cert_info = self.npm_client.get_certificate(cert_id)
+            modified_on = cert_info.get("modified_on")
+
+            if not modified_on:
+                logger.warning(f"Не удалось получить modified_on для сертификата {cert_id}")
+                return True
+
+            metadata_file = self._get_metadata_file(cert_id)
+
+            if not metadata_file.exists():
+                return True
+
+            saved_metadata = json.loads(metadata_file.read_text())
+            saved_modified_on = saved_metadata.get("modified_on")
+
+            return modified_on != saved_modified_on  # type: ignore[no-any-return]
+        except (json.JSONDecodeError, KeyError) as e:
+            logger.warning(f"Ошибка чтения метаданных для {cert_id}: {e}, будет пересинхронизирован")
+            return True
+
+    def _save_metadata(self, cert_id: int, modified_on: str) -> None:
+        """Сохранить метаданные сертификата.
+
+        Args:
+            cert_id: ID сертификата
+            modified_on: Время последнего изменения из API
+        """
+        metadata = {
+            "modified_on": modified_on,
+            "last_sync_time": datetime.now(UTC).isoformat(),
+        }
+        metadata_file = self._get_metadata_file(cert_id)
+        metadata_file.write_text(json.dumps(metadata, indent=2))
 
     def _copy_files(
         self,
@@ -428,8 +488,12 @@ class CertSyncManager:
             logger.info(f"Загрузка сертификата {cert_id} ({domain})...")
             _, content = self.npm_client.download_certificate(cert_id)
 
+            # Получить метаданные для проверки изменений
+            cert_info = self.npm_client.get_certificate(cert_id)
+            modified_on = cert_info.get("modified_on")
+
             # Проверить, изменился ли сертификат
-            if not force and not self._check_if_changed(content, cert_id):
+            if not force and not self._check_if_changed_via_api(cert_id):
                 logger.info(f"Сертификат {cert_id} не изменился, пропускаем")
                 return {"cert_id": cert_id, "status": "skipped", "message": "No changes"}
 
@@ -437,12 +501,30 @@ class CertSyncManager:
             logger.info(f"Копирование сертификата {cert_id} в {destination}...")
             self._copy_files(content, destination, rename_pattern, domain=domain, cert_id=cert_id)
 
-            # Сохранить хеш
-            self._save_hash(content, cert_id)
+            # Сохранить метаданные
+            if modified_on:
+                self._save_metadata(cert_id, modified_on)
 
             # Выполнить post-sync команду
-            if post_command:
-                self._execute_post_command(post_command)
+            if not post_command:
+                logger.warning(
+                    f"⚠️  Сертификат {cert_id}: post_command не указан! "
+                    f"Сервис может продолжать использовать старый сертификат."
+                )
+            else:
+                try:
+                    self._execute_post_command(post_command)
+                except RuntimeError as e:
+                    logger.error(
+                        f"⚠️  Сертификат {cert_id}: post_command FAILED! "
+                        f"Сервис НЕ перезагружен и использует старый сертификат! "
+                        f"Ошибка: {e}"
+                    )
+                    return {
+                        "cert_id": cert_id,
+                        "status": "partial_success",
+                        "message": f"Синхронизирован, но перезагрузка не удалась: {e}",
+                    }
 
             logger.info(f"Сертификат {cert_id} успешно синхронизирован")
             return {"cert_id": cert_id, "status": "success", "message": "Synchronized"}
@@ -558,7 +640,10 @@ def main() -> int:
     )
 
     # Команда list
-    subparsers.add_parser("list", help="Показать доступные сертификаты")
+    list_parser = subparsers.add_parser("list", help="Показать доступные сертификаты")
+    list_parser.add_argument(
+        "--verbose", "-v", action="store_true", help="Подробный вывод с полной информацией"
+    )
 
     # Команда test
     subparsers.add_parser("test", help="Проверить подключение к NPM")
@@ -574,7 +659,7 @@ def main() -> int:
             return cmd_sync(args.config, args.force, args.cert_id)
 
         elif args.command == "list":
-            return cmd_list(args.config)
+            return cmd_list(args.config, args.verbose)
 
         elif args.command == "test":
             return cmd_test(args.config)
@@ -661,11 +746,23 @@ def cmd_sync(config_file: str, force: bool = False, cert_id: int | None = None) 
         if result["status"] == "error":
             return 1
 
-        # Проверить, было ли хотя бы одно изменение
+        # Проверить результаты синхронизации
         results = result.get("results", [])
-        has_changes = any(r["status"] in ("success", "error") for r in results)
 
-        if not has_changes:
+        # Подсчитать успешные, частичные и ошибки
+        has_success = any(r["status"] == "success" for r in results)
+        has_partial = any(r["status"] == "partial_success" for r in results)
+        has_errors = any(r["status"] == "error" for r in results)
+
+        # Если были ошибки или только частичные успехи - вернуть код ошибки
+        if has_errors:
+            return 1
+
+        if has_partial and not has_success:
+            return 1
+
+        # Если нет изменений
+        if not has_success and not has_partial:
             logger.info("Изменений не обнаружено")
             return 2
 
@@ -677,11 +774,12 @@ def cmd_sync(config_file: str, force: bool = False, cert_id: int | None = None) 
         return 1
 
 
-def cmd_list(config_file: str) -> int:
+def cmd_list(config_file: str, verbose: bool = False) -> int:
     """Команда: показать доступные сертификаты.
 
     Args:
         config_file: Путь к конфигурации
+        verbose: Флаг подробного вывода
 
     Returns:
         Exit code
@@ -701,16 +799,92 @@ def cmd_list(config_file: str) -> int:
         logger.info("Получение списка сертификатов...")
         certificates = npm_client.get_certificates()
 
-        print("\nДоступные сертификаты в Nginx Proxy Manager:\n")
-        for cert in certificates:
-            cert_id = cert.get("id")
-            domain = cert.get("domain_names", ["unknown"])[0]
-            status = cert.get("meta", {}).get("is_renewal_due", False)
-            renewal_status = "⚠️ Требует обновления" if status else "✓ OK"
+        if not certificates:
+            print("\nНет доступных сертификатов в Nginx Proxy Manager\n")
+            return 0
 
-            print(f"  ID: {cert_id:3d} | Domain: {domain:30s} | {renewal_status}")
+        if verbose:
+            # Подробный режим
+            print("\nДоступные сертификаты в Nginx Proxy Manager:\n")
+            for cert in certificates:
+                cert_id = cert.get("id")
+                nice_name = cert.get("nice_name", "N/A")
+                domain_names = cert.get("domain_names", [])
+                provider = cert.get("provider", "N/A")
+                expiry_date = cert.get("expires_on")
+                created_on = cert.get("created_on")
+                modified_on = cert.get("modified_on")
+                is_renewal_due = cert.get("meta", {}).get("is_renewal_due", False)
 
-        print()
+                # Форматирование дат
+                def format_date(date_str: str | None) -> str:
+                    if not date_str:
+                        return "N/A"
+                    try:
+                        # Парсить ISO формат
+                        dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+                        return dt.strftime("%Y-%m-%d %H:%M:%S")
+                    except (ValueError, AttributeError):
+                        return date_str
+
+                # Вычислить дни до истечения
+                days_to_expiry = "N/A"
+                if expiry_date:
+                    try:
+                        exp_dt = datetime.fromisoformat(expiry_date.replace("Z", "+00:00"))
+                        now = datetime.now(UTC)
+                        delta = exp_dt - now
+                        days_to_expiry = str(delta.days)
+                    except (ValueError, AttributeError):
+                        pass
+
+                renewal_status = "⚠️ Требует обновления" if is_renewal_due else "✓ OK"
+                all_domains = ", ".join(domain_names) if domain_names else "N/A"
+
+                print(f"─── Сертификат #{cert_id} ───────────────────────────────────")
+                print(f"  Name:           {nice_name}")
+                print(f"  Domains:        {all_domains} ({len(domain_names)} total)")
+                print(f"  Provider:       {provider}")
+                print(f"  Expiry:         {format_date(expiry_date)} (через {days_to_expiry} дней)")
+                print(f"  Created:        {format_date(created_on)}")
+                print(f"  Modified:       {format_date(modified_on)}")
+                print(f"  Status:         {renewal_status}")
+                print()
+        else:
+            # Обычный режим
+            print("\nДоступные сертификаты в Nginx Proxy Manager:\n")
+            print(f"{'ID':<5} {'Domain':<30} {'Expiry':<12} {'Days':<6} {'Status':<20}")
+            print("-" * 75)
+
+            for cert in certificates:
+                cert_id = cert.get("id")
+                domain_names = cert.get("domain_names", ["unknown"])
+                domain = domain_names[0] if domain_names else "unknown"
+                expiry_date = cert.get("expires_on")
+                is_renewal_due = cert.get("meta", {}).get("is_renewal_due", False)
+
+                # Форматирование даты
+                expiry_str = "N/A"
+                days_str = "N/A"
+                if expiry_date:
+                    try:
+                        exp_dt = datetime.fromisoformat(expiry_date.replace("Z", "+00:00"))
+                        expiry_str = exp_dt.strftime("%Y-%m-%d")
+                        now = datetime.now(UTC)
+                        delta = exp_dt - now
+                        days_str = str(delta.days)
+                    except (ValueError, AttributeError):
+                        pass
+
+                renewal_status = "⚠️ Требует обновления" if is_renewal_due else "✓ OK"
+
+                print(
+                    f"{cert_id:<5} {domain[:28]:<30} {expiry_str:<12} "
+                    f"{days_str:<6} {renewal_status:<20}"
+                )
+
+            print()
+
         return 0
 
     except (ConfigError, TokenManagerError, NPMClientError) as e:

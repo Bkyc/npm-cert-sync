@@ -38,8 +38,7 @@ env/
 
 # Project specific
 .token
-.cert_hash/
-*.hash
+.cert_metadata/
 config.yaml
 logs/
 certs/
