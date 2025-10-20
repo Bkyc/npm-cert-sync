@@ -9,7 +9,6 @@ npm-cert-sync: Синхронизация SSL сертификатов из Ngin
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import shutil
@@ -228,59 +227,8 @@ class CertSyncManager:
         """
         self.config = config
         self.npm_client = npm_client
-        self.hash_dir = Path(DEFAULT_CERT_METADATA_DIR)
-        self.hash_dir.mkdir(exist_ok=True)
-
-    def _get_hash_file(self, cert_id: int) -> Path:
-        """Получить путь к файлу хеша для сертификата.
-
-        Args:
-            cert_id: ID сертификата
-
-        Returns:
-            Path к файлу хеша
-        """
-        return self.hash_dir / f"{cert_id}.json"
-
-    def _compute_hash(self, content: bytes) -> str:
-        """Вычислить SHA256 хеш содержимого.
-
-        Args:
-            content: Содержимое файла в байтах
-
-        Returns:
-            Хеш в формате hex строки
-        """
-        return hashlib.sha256(content).hexdigest()
-
-    def _check_if_changed(self, content: bytes, cert_id: int) -> bool:
-        """Проверить, изменился ли сертификат.
-
-        Args:
-            content: Новое содержимое сертификата
-            cert_id: ID сертификата
-
-        Returns:
-            True если сертификат изменился, иначе False
-        """
-        new_hash = self._compute_hash(content)
-        hash_file = self._get_hash_file(cert_id)
-
-        if not hash_file.exists():
-            return True
-
-        old_hash = hash_file.read_text().strip()
-        return new_hash != old_hash
-
-    def _save_hash(self, content: bytes, cert_id: int) -> None:
-        """Сохранить хеш сертификата.
-
-        Args:
-            content: Содержимое сертификата
-            cert_id: ID сертификата
-        """
-        hash_value = self._compute_hash(content)
-        self._get_hash_file(cert_id).write_text(hash_value)
+        self.metadata_dir = Path(DEFAULT_CERT_METADATA_DIR)
+        self.metadata_dir.mkdir(exist_ok=True)
 
     def _get_metadata_file(self, cert_id: int) -> Path:
         """Получить путь к файлу метаданных для сертификата.
@@ -291,7 +239,7 @@ class CertSyncManager:
         Returns:
             Path к файлу метаданных JSON
         """
-        return self.hash_dir / f"{cert_id}.json"
+        return self.metadata_dir / f"{cert_id}.json"
 
     def _check_if_changed_via_api(self, cert_id: int) -> bool:
         """Проверить, изменился ли сертификат через API метаданные.
@@ -316,12 +264,21 @@ class CertSyncManager:
             metadata_file = self._get_metadata_file(cert_id)
 
             if not metadata_file.exists():
+                logger.debug(f"Сертификат {cert_id}: файл метаданных не найден, будет синхронизирован")
                 return True
 
             saved_metadata = json.loads(metadata_file.read_text())
             saved_modified_on = saved_metadata.get("modified_on")
 
-            return modified_on != saved_modified_on  # type: ignore[no-any-return]
+            has_changed = modified_on != saved_modified_on
+            logger.debug(
+                f"Сертификат {cert_id}: сравнение modified_on\n"
+                f"  API:      {modified_on}\n"
+                f"  Сохранено: {saved_modified_on}\n"
+                f"  Изменился: {has_changed}"
+            )
+
+            return has_changed  # type: ignore[no-any-return]
         except (json.JSONDecodeError, KeyError) as e:
             logger.warning(f"Ошибка чтения метаданных для {cert_id}: {e}, будет пересинхронизирован")
             return True
