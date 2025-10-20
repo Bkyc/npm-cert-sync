@@ -615,6 +615,8 @@ WantedBy=multi-user.target
         calendar_spec = "*-*-* 03:00:00"  # По умолчанию ежедневно в 3:00
         if schedule == "hourly":
             calendar_spec = "*-*-* *:00:00"
+        if schedule == "eminute":
+            calendar_spec = "*-*-* *:*:00"
 
         return f"""[Unit]
 Description=npm-cert-sync Timer
