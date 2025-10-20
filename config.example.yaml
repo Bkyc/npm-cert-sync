@@ -30,4 +30,3 @@ certificates:
   # Третий пример: минимальная конфигурация (только id и destination)
   - id: 10
     destination: "/opt/certificates/main"
-

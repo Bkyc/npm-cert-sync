@@ -37,4 +37,3 @@ warn_no_return = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = "test_*.py"
-

@@ -42,8 +42,8 @@ env/
 config.yaml
 logs/
 certs/
+run.sh
 
 # OS
 .DS_Store
 Thumbs.db
-

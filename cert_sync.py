@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 npm-cert-sync: Синхронизация SSL сертификатов из Nginx Proxy Manager.
 
@@ -540,6 +540,7 @@ class AutoSyncManager:
         """
         self.script_path = Path(script_path).resolve()
         self.config_file = config_file
+        self.wrapper_script = self.script_path.parent / "run.sh"
 
     def _check_root(self) -> None:
         """Проверить наличие root прав.
@@ -550,6 +551,20 @@ class AutoSyncManager:
         if os.geteuid() != 0:
             msg = "Требуются root права. Запустите: sudo ./cert_sync.py autosync --enable"
             raise PermissionError(msg)
+
+    def _generate_wrapper_script(self) -> str:
+        """Сгенерировать содержимое wrapper-скрипта.
+
+        Returns:
+            Содержимое run.sh скрипта
+        """
+        return f"""#!/bin/bash
+# Auto-generated wrapper script for npm-cert-sync
+set -e
+
+cd "{self.script_path.parent}"
+exec uv run "{self.script_path.name}" sync
+"""
 
     def _generate_service_content(self) -> str:
         """Сгенерировать содержимое .service файла.
@@ -566,7 +581,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 WorkingDirectory={self.script_path.parent}
-ExecStart={self.script_path} sync
+ExecStart={self.wrapper_script}
 StandardOutput=journal
 StandardError=journal
 
@@ -619,6 +634,13 @@ WantedBy=timers.target
         self._check_root()
 
         try:
+            logger.info("Создание wrapper-скрипта...")
+
+            # Создать wrapper скрипт
+            self.wrapper_script.write_text(self._generate_wrapper_script())
+            self.wrapper_script.chmod(0o755)  # Сделать исполняемым
+            logger.debug(f"Wrapper скрипт создан: {self.wrapper_script}")
+
             logger.info("Создание systemd unit файлов...")
 
             # Создать service файл
@@ -702,6 +724,11 @@ WantedBy=timers.target
                 Path(self.TIMER_FILE).unlink()
                 logger.debug(f"Timer файл удалён: {self.TIMER_FILE}")
 
+            # Удалить wrapper скрипт
+            if self.wrapper_script.exists():
+                self.wrapper_script.unlink()
+                logger.debug(f"Wrapper скрипт удалён: {self.wrapper_script}")
+
             # Перезагрузить конфигурацию systemd
             subprocess.run(
                 ["systemctl", "daemon-reload"],
@@ -757,11 +784,13 @@ WantedBy=timers.target
             # Проверить существование файлов
             service_exists = Path(self.SERVICE_FILE).exists()
             timer_exists = Path(self.TIMER_FILE).exists()
+            wrapper_exists = self.wrapper_script.exists()
 
             return {
                 "is_active": is_active,
                 "service_exists": service_exists,
                 "timer_exists": timer_exists,
+                "wrapper_exists": wrapper_exists,
                 "timer_info": timer_info,
             }
 
@@ -771,6 +800,7 @@ WantedBy=timers.target
                 "is_active": False,
                 "service_exists": Path(self.SERVICE_FILE).exists(),
                 "timer_exists": Path(self.TIMER_FILE).exists(),
+                "wrapper_exists": self.wrapper_script.exists(),
                 "timer_info": {},
             }
 
@@ -1226,6 +1256,9 @@ def cmd_autosync(args: argparse.Namespace) -> int:
                 f"  Service файл:  {'✓ существует' if status['service_exists'] else '✗ не найден'}"
             )
             print(f"  Timer файл:    {'✓ существует' if status['timer_exists'] else '✗ не найден'}")
+            print(
+                f"  Wrapper скрипт: {'✓ существует' if status['wrapper_exists'] else '✗ не найден'}"
+            )
 
             if status["is_active"]:
                 print("\n  Для просмотра логов: ./cert_sync.py autosync --logs")

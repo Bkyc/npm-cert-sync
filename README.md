@@ -332,7 +332,20 @@ sudo ./cert_sync.py autosync --enable
 
 ### Как это работает
 
-Команда `autosync --enable` создает два systemd unit файла:
+Команда `autosync --enable` автоматически создает:
+
+1. **`run.sh`** - wrapper-скрипт для запуска (в папке с cert_sync.py)
+2. Два systemd unit файла в `/etc/systemd/system/`
+
+**`run.sh`** - wrapper-скрипт (генерируется автоматически):
+```bash
+#!/bin/bash
+# Auto-generated wrapper script for npm-cert-sync
+set -e
+
+cd "/home/npm-cert-sync"
+exec uv run "cert_sync.py" sync
+```
 
 **`/etc/systemd/system/npm-cert-sync.service`** - сервис для запуска синхронизации
 ```ini
@@ -344,8 +357,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=root
-WorkingDirectory=/opt/npm-cert-sync
-ExecStart=/opt/npm-cert-sync/cert_sync.py sync
+WorkingDirectory=/home/npm-cert-sync
+ExecStart=/home/npm-cert-sync/run.sh
 StandardOutput=journal
 StandardError=journal
 
