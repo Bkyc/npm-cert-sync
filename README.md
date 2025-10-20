@@ -343,8 +343,15 @@ sudo ./cert_sync.py autosync --enable
 # Auto-generated wrapper script for npm-cert-sync
 set -e
 
+# Найти uv динамически
+UV_BIN=$(which uv)
+if [ -z "$UV_BIN" ]; then
+    echo "Ошибка: uv не найден в PATH" >&2
+    exit 127
+fi
+
 cd "/home/npm-cert-sync"
-exec uv run "cert_sync.py" sync
+exec "$UV_BIN" run "cert_sync.py" sync
 ```
 
 **`/etc/systemd/system/npm-cert-sync.service`** - сервис для запуска синхронизации
@@ -358,6 +365,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 WorkingDirectory=/home/npm-cert-sync
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin"
 ExecStart=/home/npm-cert-sync/run.sh
 StandardOutput=journal
 StandardError=journal
@@ -385,6 +393,29 @@ RandomizedDelaySec=2min
 [Install]
 WantedBy=timers.target
 ```
+
+### Как работает динамический поиск `uv`
+
+Так как `systemd` запускает сервис в чистом окружении, путь к `uv` может быть не виден.
+
+**Решение состоит из двух частей:**
+
+1. **`Environment="PATH=..."`** в service файле
+   - Явно указывает директории, где systemd должен искать бинарики
+   - Включает `/root/.local/bin` (где обычно устанавливается `uv` для root)
+   - Обеспечивает совместимость на разных системах
+
+2. **Динамический поиск в `run.sh`**
+   - Wrapper-скрипт использует `which uv` для поиска полного пути
+   - Выводит понятную ошибку, если `uv` не найден (exit code 127)
+   - Работает с любой установкой `uv` (pip, apt, официальный инсталлер)
+
+**Если на вашей системе `uv` установлен в другой директории:**
+```bash
+which uv  # Узнать текущий путь
+```
+
+Добавьте эту директорию в `PATH` в service файле (отредактировав `/etc/systemd/system/npm-cert-sync.service`).
 
 Логи доступны через `journalctl`:
 ```bash

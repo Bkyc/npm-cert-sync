@@ -562,8 +562,15 @@ class AutoSyncManager:
 # Auto-generated wrapper script for npm-cert-sync
 set -e
 
+# Найти uv динамически
+UV_BIN=$(which uv)
+if [ -z "$UV_BIN" ]; then
+    echo "Ошибка: uv не найден в PATH" >&2
+    exit 127
+fi
+
 cd "{self.script_path.parent}"
-exec uv run "{self.script_path.name}" sync
+exec "$UV_BIN" run "{self.script_path.name}" sync
 """
 
     def _generate_service_content(self) -> str:
@@ -581,6 +588,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 WorkingDirectory={self.script_path.parent}
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin"
 ExecStart={self.wrapper_script}
 StandardOutput=journal
 StandardError=journal
