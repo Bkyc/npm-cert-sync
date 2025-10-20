@@ -1,0 +1,257 @@
+# npm-cert-sync
+
+Легковесный CLI инструмент для синхронизации SSL сертификатов из **Nginx Proxy Manager** в локальную файловую систему.
+
+## Зачем?
+
+Nginx Proxy Manager централизованно управляет сертификатами и автоматически их продлевает. **npm-cert-sync** позволяет использовать эти же сертификаты на других сервисах (Asterisk, Postfix, OpenVPN и т.д.) без ручного копирования.
+
+**Особенности:**
+- Читает сертификаты через REST API
+- Копирует только изменённые сертификаты (идемпотентен)
+- Выполняет команды после синхронизации (перезагрузка сервисов)
+- Безопасен для частого запуска через crontab
+
+## Быстрый старт
+
+### 1. Установка
+
+```bash
+# Установить uv (если ещё нет)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Установить зависимости
+cd npm-cert-sync
+uv sync
+chmod +x cert_sync.py
+```
+
+### 2. Настройка
+
+```bash
+# Создать конфигурацию
+cp config.example.yaml config.yaml
+nano config.yaml
+```
+
+Минимальный `config.yaml`:
+
+```yaml
+npm:
+  url: "https://npm.example.com"
+
+certificates:
+  - id: 5
+    destination: "/etc/asterisk/keys"
+    post_command: "systemctl reload asterisk"
+```
+
+### 3. Первый запуск
+
+```bash
+./cert_sync.py init        # Получить токен (введи email/пароль NPM)
+./cert_sync.py test        # Проверить подключение
+./cert_sync.py list        # Показать доступные сертификаты
+./cert_sync.py sync        # Синхронизировать
+```
+
+## Команды
+
+```bash
+./cert_sync.py init                    # Авторизация и получение токена
+./cert_sync.py sync                    # Синхронизировать изменённые сертификаты
+./cert_sync.py sync --force            # Синхронизировать все (принудительно)
+./cert_sync.py sync --cert-id 5        # Синхронизировать только cert_id 5
+./cert_sync.py list                    # Список всех сертификатов в NPM
+./cert_sync.py test                    # Проверить подключение к NPM
+./cert_sync.py sync --debug            # Детальный вывод для отладки
+```
+
+## Конфигурация
+
+### Параметры certificates
+
+| Параметр | Обязательно | Описание |
+|----------|-------------|----------|
+| `id` | Да | ID сертификата в NPM |
+| `destination` | Да | Директория для копирования |
+| `domain` | Нет | Домен (для информации и переименования) |
+| `rename_pattern` | Нет | Паттерн: `{domain}`, `{cert_id}` или имя файла |
+| `post_command` | Нет | Команда после синхронизации |
+
+### Пример с несколькими сертификатами
+
+```yaml
+npm:
+  url: "https://npm.example.com"
+
+certificates:
+  # Asterisk (VoIP)
+  - id: 5
+    domain: "voip.example.com"
+    destination: "/etc/asterisk/keys"
+    rename_pattern: "{domain}"
+    post_command: "systemctl reload asterisk"
+
+  # Postfix (SMTP)
+  - id: 7
+    domain: "mail.example.com"
+    destination: "/etc/postfix/certs"
+    post_command: "systemctl reload postfix"
+
+  # OpenVPN
+  - id: 10
+    destination: "/etc/openvpn/certs"
+```
+
+### Типы файлов
+
+NPM возвращает сертификаты архивом. npm-cert-sync автоматически преобразует:
+- `cert*.pem` → `.crt` (сертификат)
+- `privkey*.pem` → `.key` (приватный ключ)
+- `chain*.pem` → `.ca` (цепочка сертификатов)
+
+При `rename_pattern: "{domain}"` файлы станут: `example.com.crt`, `example.com.key`, `example.com.ca`
+
+## Автоматизация (crontab)
+
+```bash
+# Редактировать crontab
+crontab -e
+
+# Каждый час
+0 * * * * /opt/npm-cert-sync/cert_sync.py sync >> /var/log/npm-cert-sync.log 2>&1
+
+# Каждые 6 часов
+0 */6 * * * /opt/npm-cert-sync/cert_sync.py sync >> /var/log/npm-cert-sync.log 2>&1
+
+# Каждый день в 2:00
+0 2 * * * /opt/npm-cert-sync/cert_sync.py sync >> /var/log/npm-cert-sync.log 2>&1
+```
+
+## Идемпотентность
+
+npm-cert-sync **безопасно запускать часто**:
+
+1. Вычисляет SHA256 хеш сертификата с NPM
+2. Сравнивает с сохранённым хешем в `.cert_hash/{cert_id}.hash`
+3. Если совпадают - **пропускает копирование**
+4. Если разные - копирует и обновляет хеш
+
+Флаг `--force` игнорирует проверку и всегда копирует файлы.
+
+## Примеры для сервисов
+
+### Asterisk с переименованием
+
+```yaml
+certificates:
+  - id: 5
+    domain: "voip.example.com"
+    destination: "/etc/asterisk/keys"
+    rename_pattern: "{domain}"
+    post_command: "systemctl reload asterisk"
+```
+
+Права доступа:
+```bash
+chown -R asterisk:asterisk /etc/asterisk/keys
+chmod 640 /etc/asterisk/keys/*
+```
+
+### Postfix + Dovecot
+
+```yaml
+certificates:
+  - id: 7
+    domain: "mail.example.com"
+    destination: "/etc/postfix/certs"
+    post_command: "systemctl reload postfix"
+
+  - id: 8
+    domain: "mail.example.com"
+    destination: "/etc/dovecot/certs"
+    post_command: "systemctl reload dovecot"
+```
+
+### OpenVPN без переименования
+
+```yaml
+certificates:
+  - id: 10
+    destination: "/etc/openvpn/certs"
+    post_command: "systemctl reload openvpn@server"
+```
+
+## Решение проблем
+
+### Ошибка 401 (токен истёк)
+
+```bash
+./cert_sync.py init
+./cert_sync.py test
+```
+
+### Не найден config.yaml
+
+```bash
+cp config.example.yaml config.yaml
+nano config.yaml
+```
+
+### post_command требует sudo
+
+Если скрипт запускается не от root, добавь в `/etc/sudoers` (через `visudo`):
+
+```
+npmsync ALL=(ALL) NOPASSWD: /bin/systemctl reload asterisk
+```
+
+И в config.yaml:
+```yaml
+post_command: "sudo systemctl reload asterisk"
+```
+
+### Отладка
+
+```bash
+./cert_sync.py sync --debug        # Детальный вывод
+tail -f /var/log/npm-cert-sync.log # Просмотр логов
+rm -rf .cert_hash/                 # Сбросить кеш хешей
+```
+
+## Разработка
+
+### Окружение
+
+```bash
+uv sync --all              # Установить все зависимости (включая dev)
+pre-commit install         # Установить pre-commit хуки
+```
+
+### Проверки
+
+```bash
+uv run ruff format cert_sync.py         # Форматирование
+uv run ruff check --fix cert_sync.py    # Линтинг
+uv run mypy cert_sync.py                # Type checking
+pre-commit run --all-files              # Запуск всех проверок
+```
+
+## Коды выхода
+
+| Код | Описание |
+|-----|----------|
+| 0 | Успешная синхронизация |
+| 1 | Ошибка |
+| 2 | Нет изменений (все актуально) |
+
+## Требования
+
+- Python 3.13+
+- Доступ к API Nginx Proxy Manager
+- Учётные данные NPM (email/пароль)
+
+## Лицензия
+
+MIT

@@ -1,0 +1,33 @@
+# Пример конфигурации для npm-cert-sync
+# Скопируй это в config.yaml и отредактируй под свои нужды
+
+npm:
+  # URL Nginx Proxy Manager API
+  url: "https://npm.example.com"
+
+# Список сертификатов для синхронизации
+certificates:
+  # Первый пример: основной сертификат для Asterisk
+  - id: 5
+    # Доменное имя (опционально, для информации)
+    domain: "example.com"
+    # Путь, куда копировать файлы
+    destination: "/etc/asterisk/keys/example.com"
+    # Паттерн переименования файлов (опционально)
+    # Доступные переменные: {domain}, {cert_id}
+    # Если не указан - сохранится исходное имя из NPM
+    rename_pattern: "{domain}"
+    # Команда для выполнения после синхронизации (опционально)
+    # Например, перезагрузка сервиса
+    post_command: "systemctl reload asterisk"
+
+  # Второй пример: сертификат без переименования
+  - id: 7
+    domain: "api.example.com"
+    destination: "/etc/asterisk/keys/backup"
+    post_command: null
+
+  # Третий пример: минимальная конфигурация (только id и destination)
+  - id: 10
+    destination: "/opt/certificates/main"
+
