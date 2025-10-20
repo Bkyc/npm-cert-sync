@@ -365,7 +365,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 WorkingDirectory=/home/npm-cert-sync
-Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin"
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:~/.local/bin"
 ExecStart=/home/npm-cert-sync/run.sh
 StandardOutput=journal
 StandardError=journal
@@ -400,22 +400,22 @@ WantedBy=timers.target
 
 **Решение состоит из двух частей:**
 
-1. **`Environment="PATH=..."`** в service файле
-   - Явно указывает директории, где systemd должен искать бинарики
-   - Включает `/root/.local/bin` (где обычно устанавливается `uv` для root)
-   - Обеспечивает совместимость на разных системах
+1. **`Environment="PATH=..."`** в service файле (определяется автоматически)
+   - При запуске `autosync --enable`, PATH генерируется динамически
+   - Включает `/root/.local/bin` и `~/.local/bin` пользователя, который запустил скрипт
+   - Обеспечивает совместимость на разных системах и установках `uv`
 
 2. **Динамический поиск в `run.sh`**
    - Wrapper-скрипт использует `which uv` для поиска полного пути
    - Выводит понятную ошибку, если `uv` не найден (exit code 127)
-   - Работает с любой установкой `uv` (pip, apt, официальный инсталлер)
+   - Работает с любой установкой `uv` (pip, apt, официальный инсталлер, uv self)
 
-**Если на вашей системе `uv` установлен в другой директории:**
+**Если проблема всё ещё есть**, проверьте где установлен `uv`:
 ```bash
-which uv  # Узнать текущий путь
+which uv  # Узнать текущий путь к uv
 ```
 
-Добавьте эту директорию в `PATH` в service файле (отредактировав `/etc/systemd/system/npm-cert-sync.service`).
+Если `uv` находится в нестандартной директории, отредактируйте вручную `/etc/systemd/system/npm-cert-sync.service` и добавьте эту директорию в переменную `Environment=PATH=...`.
 
 Логи доступны через `journalctl`:
 ```bash

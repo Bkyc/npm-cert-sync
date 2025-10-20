@@ -542,6 +542,10 @@ class AutoSyncManager:
         self.config_file = config_file
         self.wrapper_script = self.script_path.parent / "run.sh"
 
+        # Определить PATH для systemd (включить директорию текущего пользователя)
+        user_local_bin = Path.home() / ".local" / "bin"
+        self.systemd_path = f"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:{user_local_bin}"
+
     def _check_root(self) -> None:
         """Проверить наличие root прав.
 
@@ -588,7 +592,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 WorkingDirectory={self.script_path.parent}
-Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin"
+Environment="PATH={self.systemd_path}"
 ExecStart={self.wrapper_script}
 StandardOutput=journal
 StandardError=journal
