@@ -112,7 +112,7 @@ certificates:
 ### Типы файлов
 
 NPM возвращает сертификаты архивом. npm-cert-sync автоматически преобразует:
-- `cert*.pem` → `.crt` (сертификат)
+- `fullchain*.pem` → `.crt` (сертификат + CA)
 - `privkey*.pem` → `.key` (приватный ключ)
 - `chain*.pem` → `.ca` (цепочка сертификатов)
 
@@ -187,10 +187,6 @@ npm-cert-sync **безопасно запускать часто**:
 
 Флаг `--force` игнорирует проверку и всегда копирует файлы.
 
-**Почему не хеш содержимого?**
-
-NPM возвращает сертификаты в tar.gz архивах с метаданными файлов (timestamps). Даже при идентичном содержимом архива, хеш может измениться при пересоздании архива. Использование `modified_on` из API гораздо надёжнее.
-
 ## Важно: post_command и перезагрузка сервисов
 
 При синхронизации сертификата **обязательно** укажите `post_command` для перезагрузки сервиса:
@@ -227,7 +223,7 @@ certificates:
     domain: "voip.example.com"
     destination: "/etc/asterisk/keys"
     rename_pattern: "{domain}"
-    post_command: "systemctl reload asterisk"
+    post_command: "chown -R asterisk:asterisk /etc/asterisk/keys && chmod 640 /etc/asterisk/keys/* && fwconsole reload"
 ```
 
 Права доступа:
