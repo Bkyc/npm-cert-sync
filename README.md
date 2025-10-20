@@ -66,6 +66,10 @@ certificates:
 ./cert_sync.py list --verbose          # Подробный список с датами и провайдером
 ./cert_sync.py test                    # Проверить подключение к NPM
 ./cert_sync.py sync --debug            # Детальный вывод для отладки
+./cert_sync.py autosync --enable       # Включить автосинхронизацию (systemd)
+./cert_sync.py autosync --status       # Статус автосинхронизации
+./cert_sync.py autosync --logs         # Логи автосинхронизации
+./cert_sync.py autosync --disable      # Отключить автосинхронизацию
 ```
 
 ## Конфигурация
@@ -130,6 +134,48 @@ crontab -e
 0 2 * * * /opt/npm-cert-sync/cert_sync.py sync >> /var/log/npm-cert-sync.log 2>&1
 ```
 
+## Автоматизация через autosync (рекомендуется)
+
+npm-cert-sync включает встроенную команду для управления автоматической синхронизацией через systemd timer:
+
+### Включить автосинхронизацию
+
+```bash
+# Включить ежедневную синхронизацию в 3:00
+sudo ./cert_sync.py autosync --enable
+
+# Изменить расписание на ежечасное
+sudo ./cert_sync.py autosync --enable --schedule hourly
+```
+
+### Проверить статус
+
+```bash
+./cert_sync.py autosync --status
+```
+
+### Просмотр логов
+
+```bash
+# Последние 50 строк
+./cert_sync.py autosync --logs
+
+# Следить в реальном времени
+./cert_sync.py autosync --logs --follow
+```
+
+### Отключить
+
+```bash
+sudo ./cert_sync.py autosync --disable
+```
+
+**Преимущества:**
+- ✓ Управление одной командой
+- ✓ Интегрировано в систему (systemd)
+- ✓ Автоматический запуск после перезагрузки
+- ✓ Централизованные логи в journalctl
+
 ## Идемпотентность
 
 npm-cert-sync **безопасно запускать часто**:
@@ -158,13 +204,13 @@ certificates:
 
 **Что происходит при отсутствии `post_command`:**
 ```
-WARNING - Сертификат 5: post_command не указан! 
+WARNING - Сертификат 5: post_command не указан!
           Сервис может продолжать использовать старый сертификат.
 ```
 
 **Что происходит при ошибке выполнения `post_command`:**
 ```
-ERROR - Сертификат 5: post_command FAILED! 
+ERROR - Сертификат 5: post_command FAILED!
         Сервис НЕ перезагружен и использует старый сертификат!
 ```
 Синхронизация вернёт код ошибки (1).
@@ -261,6 +307,83 @@ rm -rf .cert_metadata/             # Сбросить кеш метаданны�
 ```
 
 Если видите `Изменился: True` - значит сертификат был обновлен в NPM.
+
+### Автосинхронизация (autosync)
+
+```bash
+# Проверить статус autosync
+./cert_sync.py autosync --status
+
+# Посмотреть логи
+./cert_sync.py autosync --logs
+
+# Следить за логами в реальном времени
+./cert_sync.py autosync --logs --follow
+
+# Если нужна переустановка:
+sudo ./cert_sync.py autosync --disable
+sudo ./cert_sync.py autosync --enable
+```
+
+**Типичные проблемы:**
+- Если `autosync --enable` требует пароля - это нормально (необходим sudo для systemd)
+- Если логов нет - timer может еще не был запущен, подождите или проверьте `systemctl status npm-cert-sync.timer`
+- Для отладки используйте: `sudo systemctl status npm-cert-sync.timer`
+
+### Как это работает
+
+Команда `autosync --enable` создает два systemd unit файла:
+
+**`/etc/systemd/system/npm-cert-sync.service`** - сервис для запуска синхронизации
+```ini
+[Unit]
+Description=npm-cert-sync: SSL Certificate Synchronization
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/npm-cert-sync
+ExecStart=/opt/npm-cert-sync/cert_sync.py sync
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+```
+
+**`/etc/systemd/system/npm-cert-sync.timer`** - таймер для запуска сервиса по расписанию
+```ini
+[Unit]
+Description=npm-cert-sync Timer
+Requires=npm-cert-sync.service
+
+[Timer]
+# Ежедневно в 3:00
+OnCalendar=*-*-* 03:00:00
+
+# При загрузке системы
+OnBootSec=5min
+
+# Рандомизация (чтобы избежать spike нагрузки)
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target
+```
+
+Логи доступны через `journalctl`:
+```bash
+# Последние 50 строк
+journalctl -u npm-cert-sync -n 50
+
+# Следить в реальном времени
+journalctl -u npm-cert-sync -f
+
+# Смотреть лог timer-а
+journalctl -u npm-cert-sync.timer -f
+```
 
 ## Разработка
 

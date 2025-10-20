@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -74,9 +75,7 @@ class NPMClient:
             NPMClientError: При ошибке API
         """
         try:
-            response = self.session.get(
-                f"{self.base_url}/api/nginx/certificates", timeout=TIMEOUT
-            )
+            response = self.session.get(f"{self.base_url}/api/nginx/certificates", timeout=TIMEOUT)
             response.raise_for_status()
             data = response.json()
             return data if isinstance(data, list) else []
@@ -264,7 +263,9 @@ class CertSyncManager:
             metadata_file = self._get_metadata_file(cert_id)
 
             if not metadata_file.exists():
-                logger.debug(f"Сертификат {cert_id}: файл метаданных не найден, будет синхронизирован")
+                logger.debug(
+                    f"Сертификат {cert_id}: файл метаданных не найден, будет синхронизирован"
+                )
                 return True
 
             saved_metadata = json.loads(metadata_file.read_text())
@@ -280,7 +281,9 @@ class CertSyncManager:
 
             return has_changed  # type: ignore[no-any-return]
         except (json.JSONDecodeError, KeyError) as e:
-            logger.warning(f"Ошибка чтения метаданных для {cert_id}: {e}, будет пересинхронизирован")
+            logger.warning(
+                f"Ошибка чтения метаданных для {cert_id}: {e}, будет пересинхронизирован"
+            )
             return True
 
     def _save_metadata(self, cert_id: int, modified_on: str) -> None:
@@ -371,11 +374,15 @@ class CertSyncManager:
                     rel_path = item.relative_to(tmp_path)
 
                     # Пропустить сам архив, служебные файлы и fullchain (используем отдельные файлы)
-                    if rel_path.name in (
-                        "archive",
-                        "certificate.tar.gz",
-                        "cert.tar.gz",
-                    ) or "cert" in item.stem:
+                    if (
+                        rel_path.name
+                        in (
+                            "archive",
+                            "certificate.tar.gz",
+                            "cert.tar.gz",
+                        )
+                        or "cert" in item.stem
+                    ):
                         continue
 
                     # Применить переименование если указан паттерн
@@ -517,6 +524,282 @@ class CertSyncManager:
         return {"status": "completed", "results": results}
 
 
+class AutoSyncManager:
+    """Управление автоматической синхронизацией через systemd timer."""
+
+    SERVICE_NAME = "npm-cert-sync"
+    SERVICE_FILE = f"/etc/systemd/system/{SERVICE_NAME}.service"
+    TIMER_FILE = f"/etc/systemd/system/{SERVICE_NAME}.timer"
+
+    def __init__(self, script_path: str, config_file: str) -> None:
+        """Инициализация менеджера автосинхронизации.
+
+        Args:
+            script_path: Путь к скрипту cert_sync.py
+            config_file: Путь к файлу конфигурации
+        """
+        self.script_path = Path(script_path).resolve()
+        self.config_file = config_file
+
+    def _check_root(self) -> None:
+        """Проверить наличие root прав.
+
+        Raises:
+            PermissionError: Если не запущен от root
+        """
+        if os.geteuid() != 0:
+            msg = "Требуются root права. Запустите: sudo ./cert_sync.py autosync --enable"
+            raise PermissionError(msg)
+
+    def _generate_service_content(self) -> str:
+        """Сгенерировать содержимое .service файла.
+
+        Returns:
+            Содержимое service файла
+        """
+        return f"""[Unit]
+Description=npm-cert-sync: SSL Certificate Synchronization
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory={self.script_path.parent}
+ExecStart={self.script_path} sync
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+    def _generate_timer_content(self, schedule: str = "daily") -> str:
+        """Сгенерировать содержимое .timer файла.
+
+        Args:
+            schedule: Тип расписания (daily, hourly)
+
+        Returns:
+            Содержимое timer файла
+        """
+        # Определить расписание OnCalendar
+        calendar_spec = "*-*-* 03:00:00"  # По умолчанию ежедневно в 3:00
+        if schedule == "hourly":
+            calendar_spec = "*-*-* *:00:00"
+
+        return f"""[Unit]
+Description=npm-cert-sync Timer
+Requires={self.SERVICE_NAME}.service
+
+[Timer]
+# Ежедневно в 3:00
+OnCalendar={calendar_spec}
+
+# При загрузке системы
+OnBootSec=5min
+
+# Рандомизация (чтобы избежать spike нагрузки)
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target
+"""
+
+    def enable(self, schedule: str = "daily") -> None:
+        """Включить автосинхронизацию.
+
+        Args:
+            schedule: Расписание (daily, hourly)
+
+        Raises:
+            PermissionError: Если нет root прав
+            RuntimeError: Если ошибка при создании unit файлов или включении timer
+        """
+        self._check_root()
+
+        try:
+            logger.info("Создание systemd unit файлов...")
+
+            # Создать service файл
+            Path(self.SERVICE_FILE).write_text(self._generate_service_content())
+            logger.debug(f"Service файл создан: {self.SERVICE_FILE}")
+
+            # Создать timer файл
+            Path(self.TIMER_FILE).write_text(self._generate_timer_content(schedule))
+            logger.debug(f"Timer файл создан: {self.TIMER_FILE}")
+
+            # Перезагрузить конфигурацию systemd
+            logger.info("Перезагрузка systemd конфигурации...")
+            subprocess.run(
+                ["systemctl", "daemon-reload"],
+                check=True,
+                capture_output=True,
+            )
+
+            # Включить timer
+            logger.info(f"Включение {self.SERVICE_NAME}.timer...")
+            subprocess.run(
+                ["systemctl", "enable", f"{self.SERVICE_NAME}.timer"],
+                check=True,
+                capture_output=True,
+            )
+
+            # Запустить timer
+            logger.info(f"Запуск {self.SERVICE_NAME}.timer...")
+            subprocess.run(
+                ["systemctl", "start", f"{self.SERVICE_NAME}.timer"],
+                check=True,
+                capture_output=True,
+            )
+
+            logger.info("✓ Автосинхронизация успешно включена")
+
+        except subprocess.CalledProcessError as e:
+            msg = f"Ошибка при работе с systemctl: {e}"
+            raise RuntimeError(msg) from e
+        except OSError as e:
+            msg = f"Ошибка при создании unit файлов: {e}"
+            raise RuntimeError(msg) from e
+
+    def disable(self) -> None:
+        """Отключить автосинхронизацию.
+
+        Raises:
+            PermissionError: Если нет root прав
+            RuntimeError: Если ошибка при отключении timer
+        """
+        self._check_root()
+
+        try:
+            logger.info(f"Остановка {self.SERVICE_NAME}.timer...")
+            subprocess.run(
+                ["systemctl", "stop", f"{self.SERVICE_NAME}.timer"],
+                check=True,
+                capture_output=True,
+            )
+
+            logger.info(f"Отключение {self.SERVICE_NAME}.timer...")
+            subprocess.run(
+                ["systemctl", "disable", f"{self.SERVICE_NAME}.timer"],
+                check=True,
+                capture_output=True,
+            )
+
+            logger.info(f"Отключение {self.SERVICE_NAME}.service...")
+            subprocess.run(
+                ["systemctl", "disable", f"{self.SERVICE_NAME}.service"],
+                check=True,
+                capture_output=True,
+            )
+
+            # Удалить unit файлы
+            if Path(self.SERVICE_FILE).exists():
+                Path(self.SERVICE_FILE).unlink()
+                logger.debug(f"Service файл удалён: {self.SERVICE_FILE}")
+
+            if Path(self.TIMER_FILE).exists():
+                Path(self.TIMER_FILE).unlink()
+                logger.debug(f"Timer файл удалён: {self.TIMER_FILE}")
+
+            # Перезагрузить конфигурацию systemd
+            subprocess.run(
+                ["systemctl", "daemon-reload"],
+                check=True,
+                capture_output=True,
+            )
+
+            logger.info("✓ Автосинхронизация успешно отключена")
+
+        except subprocess.CalledProcessError as e:
+            msg = f"Ошибка при работе с systemctl: {e}"
+            raise RuntimeError(msg) from e
+        except OSError as e:
+            msg = f"Ошибка при удалении unit файлов: {e}"
+            raise RuntimeError(msg) from e
+
+    def status(self) -> dict[str, Any]:
+        """Получить статус автосинхронизации.
+
+        Returns:
+            Словарь со статусом timer и service
+        """
+        try:
+            # Проверить активность timer
+            result = subprocess.run(
+                ["systemctl", "is-active", f"{self.SERVICE_NAME}.timer"],
+                capture_output=True,
+                text=True,
+            )
+            is_active = result.returncode == 0
+
+            # Получить информацию о timer
+            timer_info = {}
+            if is_active:
+                try:
+                    result = subprocess.run(
+                        [
+                            "systemctl",
+                            "show",
+                            f"{self.SERVICE_NAME}.timer",
+                            "-p",
+                            "NextElapseUSecMonotonic",
+                            "-p",
+                            "LastTriggerUSec",
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    timer_info["raw"] = result.stdout
+                except Exception:
+                    pass
+
+            # Проверить существование файлов
+            service_exists = Path(self.SERVICE_FILE).exists()
+            timer_exists = Path(self.TIMER_FILE).exists()
+
+            return {
+                "is_active": is_active,
+                "service_exists": service_exists,
+                "timer_exists": timer_exists,
+                "timer_info": timer_info,
+            }
+
+        except Exception as e:
+            logger.debug(f"Ошибка при получении статуса: {e}")
+            return {
+                "is_active": False,
+                "service_exists": Path(self.SERVICE_FILE).exists(),
+                "timer_exists": Path(self.TIMER_FILE).exists(),
+                "timer_info": {},
+            }
+
+    def get_logs(self, lines: int = 50, follow: bool = False) -> None:
+        """Показать логи из journalctl.
+
+        Args:
+            lines: Количество строк для вывода
+            follow: Если True, следить за логами в реальном времени
+
+        Raises:
+            RuntimeError: Если ошибка при работе с journalctl
+        """
+        try:
+            cmd = ["journalctl", "-u", self.SERVICE_NAME, "-n", str(lines)]
+
+            if follow:
+                cmd.append("-f")
+
+            subprocess.run(cmd, check=True)
+
+        except subprocess.CalledProcessError as e:
+            msg = f"Ошибка при получении логов: {e}"
+            raise RuntimeError(msg) from e
+        except FileNotFoundError:
+            msg = "journalctl не найден в системе"
+            raise RuntimeError(msg) from None
+
+
 def load_config(config_file: str = DEFAULT_CONFIG_FILE) -> dict[str, Any]:
     """Загрузить конфигурацию из YAML файла.
 
@@ -605,6 +888,23 @@ def main() -> int:
     # Команда test
     subparsers.add_parser("test", help="Проверить подключение к NPM")
 
+    # Команда autosync
+    autosync_parser = subparsers.add_parser("autosync", help="Управление автосинхронизацией")
+    autosync_parser.add_argument("--enable", action="store_true", help="Включить автосинхронизацию")
+    autosync_parser.add_argument(
+        "--disable", action="store_true", help="Отключить автосинхронизацию"
+    )
+    autosync_parser.add_argument(
+        "--status", action="store_true", help="Показать статус автосинхронизации"
+    )
+    autosync_parser.add_argument("--logs", action="store_true", help="Показать логи")
+    autosync_parser.add_argument(
+        "--follow", "-f", action="store_true", help="Следить за логами в реальном времени"
+    )
+    autosync_parser.add_argument(
+        "--schedule", default="daily", help="Расписание: daily (3:00) или hourly"
+    )
+
     args = parser.parse_args()
     setup_logging(args.debug)
 
@@ -620,6 +920,9 @@ def main() -> int:
 
         elif args.command == "test":
             return cmd_test(args.config)
+
+        elif args.command == "autosync":
+            return cmd_autosync(args)
 
         else:
             parser.print_help()
@@ -879,6 +1182,66 @@ def cmd_test(config_file: str) -> int:
         return 0
 
     except (ConfigError, TokenManagerError, NPMClientError) as e:
+        logger.error(f"Ошибка: {e}")
+        return 1
+
+
+def cmd_autosync(args: argparse.Namespace) -> int:
+    """Команда: управление автосинхронизацией.
+
+    Args:
+        args: Распарсенные аргументы командной строки
+
+    Returns:
+        Exit code
+    """
+    script_path = sys.argv[0]
+    manager = AutoSyncManager(script_path, args.config)
+
+    try:
+        if args.enable:
+            logger.info(f"Включение автосинхронизации (расписание: {args.schedule})...")
+            manager.enable(schedule=args.schedule)
+            return 0
+
+        elif args.disable:
+            logger.info("Отключение автосинхронизации...")
+            manager.disable()
+            return 0
+
+        elif args.logs:
+            manager.get_logs(follow=args.follow)
+            return 0
+
+        elif args.status or (not args.enable and not args.disable and not args.logs):
+            # Показать статус (по умолчанию если нет флагов)
+            status = manager.status()
+
+            if status["is_active"]:
+                print("\n✓ Статус: АКТИВНА")
+            else:
+                print("\n✗ Статус: ОТКЛЮЧЕНА")
+
+            print(
+                f"  Service файл:  {'✓ существует' if status['service_exists'] else '✗ не найден'}"
+            )
+            print(f"  Timer файл:    {'✓ существует' if status['timer_exists'] else '✗ не найден'}")
+
+            if status["is_active"]:
+                print("\n  Для просмотра логов: ./cert_sync.py autosync --logs")
+                print("  Для отключения: sudo ./cert_sync.py autosync --disable\n")
+            else:
+                print("\n  Для включения: sudo ./cert_sync.py autosync --enable\n")
+
+            return 0
+
+        else:
+            return 0
+
+    except PermissionError as e:
+        logger.error(str(e))
+        return 1
+    except Exception as e:
         logger.error(f"Ошибка: {e}")
         return 1
 
