@@ -4,6 +4,11 @@
 npm:
   # URL Nginx Proxy Manager API
   url: "https://npm.example.com"
+  # Учетные данные для автоматического обновления токена (опционально)
+  # Если не указаны, токен нужно будет обновлять вручную через './cert_sync.py init'
+  # Также можно задать через переменные окружения NPM_EMAIL и NPM_PASSWORD
+  # email: "admin@example.com"
+  # password: "your_password"
 
 # Список сертификатов для синхронизации
 certificates:

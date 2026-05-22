@@ -9,15 +9,20 @@ npm-cert-sync: Синхронизация SSL сертификатов из Ngin
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import requests
 import yaml
@@ -78,7 +83,11 @@ class NPMClient:
             response = self.session.get(f"{self.base_url}/api/nginx/certificates", timeout=TIMEOUT)
             response.raise_for_status()
             data = response.json()
-            return data if isinstance(data, list) else []
+            if isinstance(data, list):
+                res_list = cast(list[dict[str, Any]], data)
+                return res_list
+            empty_list: list[dict[str, Any]] = []
+            return empty_list
         except requests.RequestException as e:
             msg = f"Ошибка получения списка сертификатов: {e}"
             raise NPMClientError(msg) from e
@@ -101,7 +110,11 @@ class NPMClient:
             )
             response.raise_for_status()
             data = response.json()
-            return data if isinstance(data, dict) else {}
+            if isinstance(data, dict):
+                res_dict = cast(dict[str, Any], data)
+                return res_dict
+            empty_dict: dict[str, Any] = {}
+            return empty_dict
         except requests.RequestException as e:
             msg = f"Ошибка получения сертификата {cert_id}: {e}"
             raise NPMClientError(msg) from e
@@ -291,7 +304,7 @@ class CertSyncManager:
 
         Args:
             cert_id: ID сертификата
-            modified_on: Время последнего изменения из API
+            modified_on: Дата/время изменения с API
         """
         metadata = {
             "modified_on": modified_on,
@@ -320,9 +333,6 @@ class CertSyncManager:
         Raises:
             OSError: Если не удалось создать директорию или распаковать архив
         """
-        import tarfile
-        import tempfile
-        import zipfile
 
         # Маппинг типов файлов для преобразования имён
         file_type_map = {
@@ -333,6 +343,43 @@ class CertSyncManager:
 
         dest_path = Path(dest)
         dest_path.mkdir(parents=True, exist_ok=True)
+
+        def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
+            for member in zf.infolist():
+                member_path = Path(member.filename)
+                if member_path.is_absolute() or ".." in member_path.parts:
+                    logger.warning(f"Пропущен небезопасный файл в ZIP: {member.filename}")
+                    continue
+                try:
+                    target_file = (dest_dir / member_path).resolve()
+                    if not target_file.is_relative_to(dest_dir.resolve()):
+                        logger.warning(f"Пропущен небезопасный путь в ZIP: {member.filename}")
+                        continue
+                except Exception:
+                    logger.warning(f"Ошибка проверки пути ZIP: {member.filename}")
+                    continue
+                zf.extract(member, dest_dir)
+
+        def safe_extract_tar(tar: tarfile.TarFile, dest_dir: Path) -> None:
+            safe_members: list[tarfile.TarInfo] = []
+            for member in tar.getmembers():
+                if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+                    logger.warning(f"Пропущен нестандартный tar-entry: {member.name}")
+                    continue
+                member_path = Path(member.name)
+                if member_path.is_absolute() or ".." in member_path.parts:
+                    logger.warning(f"Пропущен небезопасный файл в Tar: {member.name}")
+                    continue
+                try:
+                    target_file = (dest_dir / member_path).resolve()
+                    if not target_file.is_relative_to(dest_dir.resolve()):
+                        logger.warning(f"Пропущен небезопасный путь в Tar: {member.name}")
+                        continue
+                except Exception:
+                    logger.warning(f"Ошибка проверки пути Tar: {member.name}")
+                    continue
+                safe_members.append(member)
+            tar.extractall(dest_dir, members=safe_members)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
@@ -347,23 +394,23 @@ class CertSyncManager:
                     # Распаковать ZIP архив
                     logger.debug("Обнаружен ZIP архив")
                     with zipfile.ZipFile(archive_path, "r") as zf:
-                        zf.extractall(tmp_path)
+                        safe_extract_zip(zf, tmp_path)
                 else:
                     # Распаковать tar.gz архив
                     logger.debug("Обнаружен tar.gz архив")
                     with tarfile.open(archive_path, "r:gz") as tar:
-                        tar.extractall(tmp_path)
+                        safe_extract_tar(tar, tmp_path)
             except (tarfile.ReadError, zipfile.BadZipFile) as e:
                 # Попробовать альтернативный формат
                 try:
                     if is_zip:
                         logger.debug("Попытка открыть как tar.gz")
                         with tarfile.open(archive_path, "r:gz") as tar:
-                            tar.extractall(tmp_path)
+                            safe_extract_tar(tar, tmp_path)
                     else:
                         logger.debug("Попытка открыть как ZIP")
                         with zipfile.ZipFile(archive_path, "r") as zf:
-                            zf.extractall(tmp_path)
+                            safe_extract_zip(zf, tmp_path)
                 except Exception as fallback_error:
                     msg = f"Не удалось распаковать архив: {e}, {fallback_error}"
                     raise OSError(msg) from fallback_error
@@ -448,18 +495,33 @@ class CertSyncManager:
             return {"cert_id": cert_id, "status": "error", "message": msg}
 
         try:
-            # Скачать сертификат
-            logger.info(f"Загрузка сертификата {cert_id} ({domain})...")
-            _, content = self.npm_client.download_certificate(cert_id)
-
             # Получить метаданные для проверки изменений
+            logger.debug(f"Получение информации о сертификате {cert_id}...")
             cert_info = self.npm_client.get_certificate(cert_id)
             modified_on = cert_info.get("modified_on")
 
             # Проверить, изменился ли сертификат
-            if not force and not self._check_if_changed_via_api(cert_id):
-                logger.info(f"Сертификат {cert_id} не изменился, пропускаем")
-                return {"cert_id": cert_id, "status": "skipped", "message": "No changes"}
+            if not force:
+                metadata_file = self._get_metadata_file(cert_id)
+                if metadata_file.exists():
+                    try:
+                        saved_metadata = json.loads(metadata_file.read_text())
+                        saved_modified_on = saved_metadata.get("modified_on")
+                        if modified_on and modified_on == saved_modified_on:
+                            logger.info(f"Сертификат {cert_id} не изменился, пропускаем")
+                            return {
+                                "cert_id": cert_id,
+                                "status": "skipped",
+                                "message": "No changes",
+                            }
+                    except Exception as e:
+                        logger.warning(
+                            f"Ошибка чтения метаданных для {cert_id}: {e}, будет пересинхронизирован"
+                        )
+
+            # Скачать сертификат
+            logger.info(f"Загрузка сертификата {cert_id} ({domain})...")
+            _, content = self.npm_client.download_certificate(cert_id)
 
             # Копировать файлы
             logger.info(f"Копирование сертификата {cert_id} в {destination}...")
@@ -516,7 +578,7 @@ class CertSyncManager:
                 logger.warning(f"Сертификат с ID {cert_id} не найден в конфигурации")
                 return {"status": "error", "message": f"Certificate {cert_id} not found"}
 
-        results = []
+        results: list[dict[str, Any]] = []
         for cert in certificates:
             result = self.sync_certificate(cert, force=force)
             results.append(result)
@@ -574,7 +636,7 @@ if [ -z "$UV_BIN" ]; then
 fi
 
 cd "{self.script_path.parent}"
-exec "$UV_BIN" run "{self.script_path.name}" sync
+exec "$UV_BIN" run "{self.script_path.name}" --config "{self.config_file}" sync
 """
 
     def _generate_service_content(self) -> str:
@@ -866,11 +928,13 @@ def load_config(config_file: str = DEFAULT_CONFIG_FILE) -> dict[str, Any]:
 
     try:
         with open(config_path) as f:
-            config_data: dict[str, Any] = yaml.safe_load(f)
+            raw_data = yaml.safe_load(f)
 
         # Валидация конфигурации
-        if not config_data or not isinstance(config_data, dict):
+        if not raw_data or not isinstance(raw_data, dict):
             raise ConfigError("Конфигурация пуста")
+
+        config_data = cast(dict[str, Any], raw_data)
 
         if "npm" not in config_data or "url" not in config_data.get("npm", {}):
             raise ConfigError("Отсутствует npm.url в конфигурации")
@@ -882,6 +946,84 @@ def load_config(config_file: str = DEFAULT_CONFIG_FILE) -> dict[str, Any]:
     except yaml.YAMLError as e:
         msg = f"Ошибка парсинга YAML: {e}"
         raise ConfigError(msg) from e
+
+
+def get_npm_client(config: dict[str, Any]) -> NPMClient:
+    """Получить аутентифицированный NPM клиент, обновляя токен при необходимости.
+
+    Args:
+        config: Словарь конфигурации
+
+    Returns:
+        Инициализированный NPMClient
+
+    Raises:
+        TokenManagerError: Если токен отсутствует и учетные данные не настроены
+        NPMClientError: При ошибке автоматической авторизации
+    """
+    base_url = config["npm"]["url"]
+    token_mgr = TokenManager()
+    token = token_mgr.load_token()
+
+    # Проверить срок действия токена
+    token_expired = True
+    if token:
+        try:
+            parts = token.split(".")
+            if len(parts) == 3:
+                payload_b64 = parts[1]
+                payload_b64 += "=" * (4 - len(payload_b64) % 4)
+                payload_json = base64.urlsafe_b64decode(payload_b64).decode("utf-8")
+                payload = json.loads(payload_json)
+                exp = payload.get("exp")
+                if exp is not None:
+                    # Считаем токен истекшим, если осталось менее 5 минут
+                    if exp > (time.time() + 300):
+                        token_expired = False
+                        logger.debug("Используется существующий валидный токен")
+                else:
+                    # Если exp нет в токене, считаем его валидным по умолчанию
+                    token_expired = False
+        except Exception as e:
+            logger.debug(f"Ошибка проверки срока действия токена: {e}")
+
+    if token and not token_expired:
+        return NPMClient(base_url, token)
+
+    # Токен просрочен или отсутствует. Пробуем получить новые учетные данные.
+    email = os.environ.get("NPM_EMAIL") or config["npm"].get("email")
+    password = os.environ.get("NPM_PASSWORD") or config["npm"].get("password")
+
+    if email and password:
+        try:
+            if token:
+                logger.info("Срок действия токена истек. Выполняется автоматическое обновление...")
+            else:
+                logger.info("Токен не найден. Выполняется автоматический вход...")
+
+            new_token = NPMClient.login(base_url, email, password)
+            token_mgr.save_token(new_token)
+            return NPMClient(base_url, new_token)
+        except Exception as e:
+            if token:
+                logger.warning(
+                    f"⚠️ Автоматическое обновление токена не удалось ({e}). "
+                    f"Попытка использовать старый токен..."
+                )
+                return NPMClient(base_url, token)
+            raise NPMClientError(f"Автоматический вход не удался: {e}") from e
+
+    if not token:
+        raise TokenManagerError(
+            "Токен не найден. Укажите npm.email и npm.password в config.yaml, "
+            "задайте переменные окружения NPM_EMAIL/NPM_PASSWORD или выполните './cert_sync.py init'"
+        )
+
+    logger.warning(
+        "⚠️ Срок действия токена истек, но учетные данные для обновления не найдены "
+        "в конфигурации или окружении. Попытка использовать старый токен..."
+    )
+    return NPMClient(base_url, token)
 
 
 def setup_logging(debug: bool = False) -> None:
@@ -947,7 +1089,10 @@ def main() -> int:
         "--follow", "-f", action="store_true", help="Следить за логами в реальном времени"
     )
     autosync_parser.add_argument(
-        "--schedule", default="daily", help="Расписание: daily (3:00) или hourly"
+        "--schedule",
+        default="daily",
+        choices=["daily", "hourly", "eminute"],
+        help="Расписание: daily (3:00) или hourly",
     )
 
     args = parser.parse_args()
@@ -955,7 +1100,7 @@ def main() -> int:
 
     try:
         if args.command == "init":
-            return cmd_init()
+            return cmd_init(args.config)
 
         elif args.command == "sync":
             return cmd_sync(args.config, args.force, args.cert_id)
@@ -981,8 +1126,11 @@ def main() -> int:
         return 1
 
 
-def cmd_init() -> int:
+def cmd_init(config_file: str = DEFAULT_CONFIG_FILE) -> int:
     """Команда: инициализация (получение токена).
+
+    Args:
+        config_file: Путь к файлу конфигурации
 
     Returns:
         Exit code
@@ -990,7 +1138,7 @@ def cmd_init() -> int:
     logger.info("Инициализация npm-cert-sync")
 
     try:
-        config = load_config()
+        config = load_config(config_file)
     except ConfigError as e:
         logger.error(f"Ошибка конфигурации: {e}")
         return 1
@@ -1034,15 +1182,7 @@ def cmd_sync(config_file: str, force: bool = False, cert_id: int | None = None) 
     """
     try:
         config = load_config(config_file)
-        token_mgr = TokenManager()
-        token = token_mgr.load_token()
-
-        if not token:
-            msg = "Токен не найден. Выполните 'cert_sync.py init' для получения токена"
-            raise TokenManagerError(msg)
-
-        base_url = config["npm"]["url"]
-        npm_client = NPMClient(base_url, token)
+        npm_client = get_npm_client(config)
         sync_mgr = CertSyncManager(config, npm_client)
 
         logger.info("Начало синхронизации сертификатов...")
@@ -1091,15 +1231,7 @@ def cmd_list(config_file: str, verbose: bool = False) -> int:
     """
     try:
         config = load_config(config_file)
-        token_mgr = TokenManager()
-        token = token_mgr.load_token()
-
-        if not token:
-            msg = "Токен не найден. Выполните 'cert_sync.py init' для получения токена"
-            raise TokenManagerError(msg)
-
-        base_url = config["npm"]["url"]
-        npm_client = NPMClient(base_url, token)
+        npm_client = get_npm_client(config)
 
         logger.info("Получение списка сертификатов...")
         certificates = npm_client.get_certificates()
@@ -1208,21 +1340,13 @@ def cmd_test(config_file: str) -> int:
     """
     try:
         config = load_config(config_file)
-        token_mgr = TokenManager()
-        token = token_mgr.load_token()
+        npm_client = get_npm_client(config)
 
-        if not token:
-            msg = "Токен не найден. Выполните 'cert_sync.py init' для получения токена"
-            raise TokenManagerError(msg)
-
-        base_url = config["npm"]["url"]
-        npm_client = NPMClient(base_url, token)
-
-        logger.info(f"Проверка подключения к {base_url}...")
+        logger.info(f"Проверка подключения к {npm_client.base_url}...")
         certificates = npm_client.get_certificates()
 
         print("\n✓ Подключение успешно!")
-        print(f"  URL: {base_url}")
+        print(f"  URL: {npm_client.base_url}")
         print(f"  Доступных сертификатов: {len(certificates)}\n")
         return 0
 

@@ -1,0 +1,25 @@
+# Конфигурация markdownlint-cli2 (всё в одном файле)
+# https://github.com/DavidAnson/markdownlint-cli2#configuration
+
+# Правила проверки Markdown
+config:
+  default: true
+  MD013: false # line-length - отключаем проверку длины строки
+  MD033: false # no-inline-html - отключаем проверку inline HTML
+
+# Какие файлы игнорировать при проверке
+ignores:
+  - "node_modules"
+  - "**/node_modules/**"
+  - ".venv"
+  - "**/.venv/**"
+  - "dist"
+  - "build"
+  - "**/vendor/**"
+  - "dbt_packages"
+  - "**dbt_packages/**"
+  - ".cursor/commands/**"
+  - ".agent/rules/**"
+  - "apps/admin_panel/**"
+# Автоматически учитывать .gitignore
+gitignore: true

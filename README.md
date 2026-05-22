@@ -7,6 +7,7 @@
 Nginx Proxy Manager централизованно управляет сертификатами и автоматически их продлевает. **npm-cert-sync** позволяет использовать эти же сертификаты на других сервисах (Asterisk, Postfix, OpenVPN и т.д.) без ручного копирования.
 
 **Особенности:**
+
 - Читает сертификаты через REST API
 - Копирует только изменённые сертификаты (идемпотентен)
 - Выполняет команды после синхронизации (перезагрузка сервисов)
@@ -65,7 +66,7 @@ certificates:
 ./cert_sync.py list                    # Список всех сертификатов в NPM
 ./cert_sync.py list --verbose          # Подробный список с датами и провайдером
 ./cert_sync.py test                    # Проверить подключение к NPM
-./cert_sync.py sync --debug            # Детальный вывод для отладки
+./cert_sync.py --debug sync            # Детальный вывод для отладки
 ./cert_sync.py autosync --enable       # Включить автосинхронизацию (systemd)
 ./cert_sync.py autosync --status       # Статус автосинхронизации
 ./cert_sync.py autosync --logs         # Логи автосинхронизации
@@ -76,13 +77,13 @@ certificates:
 
 ### Параметры certificates
 
-| Параметр | Обязательно | Описание |
-|----------|-------------|----------|
-| `id` | Да | ID сертификата в NPM |
-| `destination` | Да | Директория для копирования |
-| `domain` | Нет | Домен (для информации и переименования) |
-| `rename_pattern` | Нет | Паттерн: `{domain}`, `{cert_id}` или имя файла |
-| `post_command` | Нет | Команда после синхронизации |
+| Параметр         | Обязательно | Описание                                       |
+| ---------------- | ----------- | ---------------------------------------------- |
+| `id`             | Да          | ID сертификата в NPM                           |
+| `destination`    | Да          | Директория для копирования                     |
+| `domain`         | Нет         | Домен (для информации и переименования)        |
+| `rename_pattern` | Нет         | Паттерн: `{domain}`, `{cert_id}` или имя файла |
+| `post_command`   | Нет         | Команда после синхронизации                    |
 
 ### Пример с несколькими сертификатами
 
@@ -112,6 +113,7 @@ certificates:
 ### Типы файлов
 
 NPM возвращает сертификаты архивом. npm-cert-sync автоматически преобразует:
+
 - `fullchain*.pem` → `.crt` (сертификат + CA)
 - `privkey*.pem` → `.key` (приватный ключ)
 - `chain*.pem` → `.ca` (цепочка сертификатов)
@@ -171,6 +173,7 @@ sudo ./cert_sync.py autosync --disable
 ```
 
 **Преимущества:**
+
 - ✓ Управление одной командой
 - ✓ Интегрировано в систему (systemd)
 - ✓ Автоматический запуск после перезагрузки
@@ -195,20 +198,23 @@ npm-cert-sync **безопасно запускать часто**:
 certificates:
   - id: 5
     destination: "/etc/asterisk/keys"
-    post_command: "systemctl reload asterisk"  # ← КРИТИЧНО!
+    post_command: "systemctl reload asterisk" # ← КРИТИЧНО!
 ```
 
 **Что происходит при отсутствии `post_command`:**
-```
+
+```log
 WARNING - Сертификат 5: post_command не указан!
           Сервис может продолжать использовать старый сертификат.
 ```
 
 **Что происходит при ошибке выполнения `post_command`:**
-```
+
+```log
 ERROR - Сертификат 5: post_command FAILED!
         Сервис НЕ перезагружен и использует старый сертификат!
 ```
+
 Синхронизация вернёт код ошибки (1).
 
 **Без перезагрузки сервис не узнает о новом сертификате!** Используйте `post_command` обязательно.
@@ -227,6 +233,7 @@ certificates:
 ```
 
 Права доступа:
+
 ```bash
 chown -R asterisk:asterisk /etc/asterisk/keys
 chmod 640 /etc/asterisk/keys/*
@@ -276,11 +283,12 @@ nano config.yaml
 
 Если скрипт запускается не от root, добавь в `/etc/sudoers` (через `visudo`):
 
-```
+```bash
 npmsync ALL=(ALL) NOPASSWD: /bin/systemctl reload asterisk
 ```
 
 И в config.yaml:
+
 ```yaml
 post_command: "sudo systemctl reload asterisk"
 ```
@@ -288,13 +296,14 @@ post_command: "sudo systemctl reload asterisk"
 ### Отладка
 
 ```bash
-./cert_sync.py sync --debug        # Детальный вывод с логированием check_if_changed_via_api
+./cert_sync.py --debug sync        # Детальный вывод с логированием check_if_changed_via_api
 tail -f /var/log/npm-cert-sync.log # Просмотр логов
 rm -rf .cert_metadata/             # Сбросить кеш метаданных (пересинхронизирует ВСЕ сертификаты)
 ```
 
 **Пример debug вывода:**
-```
+
+```log
 2025-10-20 09:05:39 - DEBUG - Сертификат 5: сравнение modified_on
   API:       2025-10-17T03:58:23.000Z
   Сохранено: 2025-10-17T03:58:23.000Z
@@ -322,6 +331,7 @@ sudo ./cert_sync.py autosync --enable
 ```
 
 **Типичные проблемы:**
+
 - Если `autosync --enable` требует пароля - это нормально (необходим sudo для systemd)
 - Если логов нет - timer может еще не был запущен, подождите или проверьте `systemctl status npm-cert-sync.timer`
 - Для отладки используйте: `sudo systemctl status npm-cert-sync.timer`
@@ -334,6 +344,7 @@ sudo ./cert_sync.py autosync --enable
 2. Два systemd unit файла в `/etc/systemd/system/`
 
 **`run.sh`** - wrapper-скрипт (генерируется автоматически):
+
 ```bash
 #!/bin/bash
 # Auto-generated wrapper script for npm-cert-sync
@@ -346,11 +357,12 @@ if [ -z "$UV_BIN" ]; then
     exit 127
 fi
 
-cd "/home/npm-cert-sync"
-exec "$UV_BIN" run "cert_sync.py" sync
+cd /home/npm-cert-sync
+exec "$UV_BIN" run cert_sync.py --config /home/npm-cert-sync/config.yaml sync
 ```
 
 **`/etc/systemd/system/npm-cert-sync.service`** - сервис для запуска синхронизации
+
 ```ini
 [Unit]
 Description=npm-cert-sync: SSL Certificate Synchronization
@@ -372,12 +384,14 @@ WantedBy=multi-user.target
 ```
 
 **Важно:** `SuccessExitStatus=0 2` означает, что systemd считает успешными оба кода выхода:
+
 - `0` - нормальный успех (сертификаты синхронизированы)
 - `2` - нет изменений (сертификаты не изменились, это тоже успех)
 
 Без этой строки systemd выдаёт ошибку при коде выхода 2, хотя это нормальное состояние.
 
 **`/etc/systemd/system/npm-cert-sync.timer`** - таймер для запуска сервиса по расписанию
+
 ```ini
 [Unit]
 Description=npm-cert-sync Timer
@@ -414,6 +428,7 @@ WantedBy=timers.target
    - Работает с любой установкой `uv` (pip, apt, официальный инсталлер, uv self)
 
 **Если проблема всё ещё есть**, проверьте где установлен `uv`:
+
 ```bash
 which uv  # Узнать текущий путь к uv
 ```
@@ -421,6 +436,7 @@ which uv  # Узнать текущий путь к uv
 Если `uv` находится в нестандартной директории, отредактируйте вручную `/etc/systemd/system/npm-cert-sync.service` и добавьте эту директорию в переменную `Environment=PATH=...`.
 
 Логи доступны через `journalctl`:
+
 ```bash
 # Последние 50 строк
 journalctl -u npm-cert-sync -n 50
@@ -452,11 +468,11 @@ pre-commit run --all-files              # Запуск всех проверок
 
 ## Коды выхода
 
-| Код | Описание |
-|-----|----------|
-| 0 | Успешная синхронизация |
-| 1 | Ошибка |
-| 2 | Нет изменений (все актуально) |
+| Код | Описание                      |
+| --- | ----------------------------- |
+| 0   | Успешная синхронизация        |
+| 1   | Ошибка                        |
+| 2   | Нет изменений (все актуально) |
 
 ## Требования
 
