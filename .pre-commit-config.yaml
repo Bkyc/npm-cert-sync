@@ -1,22 +1,47 @@
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.14.1
-    hooks:
-      - id: ruff-format
-      - id: ruff-check
-        args: ["--fix"]
+- repo: https://github.com/pre-commit/pre-commit-hooks
+  rev: v6.0.0
+  hooks:
+  - id: detect-private-key
+  - id: trailing-whitespace
+  - id: end-of-file-fixer
+  - id: check-yaml
+  - id: check-toml
+  - id: check-json
+    exclude: ^\.vscode/
+  - id: check-merge-conflict
+  - id: check-added-large-files
+  - id: debug-statements
 
-  - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
-    hooks:
-      - id: trailing-whitespace
-      - id: end-of-file-fixer
-      - id: check-yaml
-      - id: check-added-large-files
+- repo: local
+  hooks:
+  - id: ruff-format
+    name: ruff format
+    entry: uv run ruff format --force-exclude
+    language: system
+    types: [ python ]
+    require_serial: true
+  - id: ruff-check
+    name: ruff check
+    entry: uv run ruff check --force-exclude --fix
+    language: system
+    types: [ python ]
+    require_serial: true
 
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.18.2
-    hooks:
-      - id: mypy
-        additional_dependencies: ["types-PyYAML", "types-requests"]
-        args: ["--strict"]
+- repo: local
+  hooks:
+  - id: mypy-local
+    name: mypy
+    entry: uv run mypy . --strict
+    language: system
+    pass_filenames: false
+    types: [ python ]
+
+- repo: local
+  hooks:
+  - id: markdownlint-cli2-local
+    name: markdownlint-cli2
+    entry: markdownlint-cli2
+    language: system
+    args: [ "--fix" ]
+    types: [ markdown ]
